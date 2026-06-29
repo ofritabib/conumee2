@@ -4,7 +4,7 @@
 #' @import GenomicRanges
 #' @import IRanges
 #' @import GenomeInfoDb
-#' @importFrom rtracklayer import
+#' @importFrom rtracklayer import import.chain liftOver
 NULL
 
 #' CNV.create_anno
@@ -13,10 +13,11 @@ NULL
 #' @param bin_minsize numeric. Minimum size of a bin.
 #' @param bin_maxsize numeric. Maximum size of a bin. Merged bins that are larger are filtered out.
 #' @param array_type character. One of \code{450k}, \code{EPIC}, \code{EPICv2}, \code{mouse}. When analyzing data from multiple array types, choose between \code{overlap.1} for 450k and EPIC, \code{overlap.2} for EPIC and EPICv2 or \code{overlap.3} for 450k, EPIC, EPICv2.
-#' @param genome character. This parameter can be set to \code{hg38} when working with EPICv2 data. It will be ignored if \code{array_type = mouse}.
+#' @param genome character. Genome build to use. \code{"hg19"} (default) or \code{"hg38"}. For \code{EPICv2} arrays, hg38 coordinates are bundled natively. For \code{450k} and \code{EPIC} arrays, probe coordinates are lifted over from hg19 to hg38 using \code{rtracklayer::liftOver}; see the \code{chain} parameter. Ignored when \code{array_type = "mouse"}.
+#' @param chain Used when \code{genome = "hg38"} and the array type is \code{450k} or \code{EPIC} (i.e., arrays without native hg38 probe coordinates). Accepts \code{NULL} (auto-download hg19ToHg38.over.chain.gz from UCSC), a file path to a \code{.chain} or \code{.chain.gz} file, or a \code{Chain} object returned by \code{rtracklayer::import.chain()}. Ignored when native hg38 coordinates are available (EPICv2) or when \code{genome = "hg19"}.
 #' @param features vector. Per default (i.e., if left set to NULL), all unique CpGs on the array are used for the analysis. Provide a vector with Probe IDs to instead create a customized set of probes, as for sesame-masked intensities.
-#' @param exclude_regions GRanges object or path to bed file containing genomic regions to be excluded.
-#' @param detail_regions GRanges object or path to bed file containing genomic regions to be examined in detail.
+#' @param exclude_regions GRanges object or path to bed file containing genomic regions to be excluded. Should be in the coordinate system of the requested \code{genome}.
+#' @param detail_regions GRanges object or path to bed file containing genomic regions to be examined in detail. Should be in the coordinate system of the requested \code{genome}.
 #' @param chrXY logical. Should chromosome X and Y be included in the analysis?
 #' @return \code{CNV.anno} object.
 #' @details This function collects all annotations required for CNV analysis using Illumina 450k, EPIC or Mouse arrays. The output \code{CNV.anno} object is not editable. Rerun \code{CNV.create_anno} to change parameters.
@@ -26,7 +27,7 @@ NULL
 #' anno
 #' @author Volker Hovestadt \email{conumee@@hovestadt.bio}, Bjarne Daenekas
 #' @export
-CNV.create_anno <- function(bin_minprobes = 15, bin_minsize = 50000, bin_maxsize = 5e+06, array_type = "450k", genome = "hg19", features = NULL, exclude_regions = NULL, detail_regions = NULL, chrXY = FALSE) {
+CNV.create_anno <- function(bin_minprobes = 15, bin_minsize = 50000, bin_maxsize = 5e+06, array_type = "450k", genome = "hg19", chain = NULL, features = NULL, exclude_regions = NULL, detail_regions = NULL, chrXY = FALSE) {
   object <- new("CNV.anno")
   object@date <- date()
 
@@ -61,9 +62,6 @@ CNV.create_anno <- function(bin_minprobes = 15, bin_minsize = 50000, bin_maxsize
     }
 
     if (genome == "hg38") {
-      if (!is.element("EPICv2", array_type)) {
-        stop("only the EPICv2 array supports the hg38 annotation")
-      }
       message("using hg38 genome annotations from UCSC")
       tbl <- tbl_ucsc_hg38
     }
@@ -128,6 +126,20 @@ CNV.create_anno <- function(bin_minprobes = 15, bin_minsize = 50000, bin_maxsize
     } else if (all(array_type %in% c("450k", "EPIC", "EPICv2"))) {
       probes <- probesEPICv2[probesEPICv2$Methyl450_Loci != "" & probesEPICv2$EPICv1_Loci != ""]
       probes$EPICv1_Loci <- probes$Methyl450_Loci <- NULL
+    }
+
+    # For 450k/EPIC arrays with hg38, probe coordinates are hg19 and must be lifted over.
+    # EPICv2-containing arrays already use native hg38 coordinates (probesEPICv2.hg38).
+    if (genome == "hg38" && !is.element("EPICv2", array_type)) {
+      chain_obj <- .resolve_chain_hg19_hg38(chain)
+      message("lifting over ", length(probes), " probe coordinates from hg19 to hg38 ...")
+      probes_lifted <- rtracklayer::liftOver(probes, chain_obj)
+      mapped <- lengths(probes_lifted) == 1L
+      if (any(!mapped))
+        message("  dropped ", sum(!mapped), " probes with ambiguous or missing hg38 mappings")
+      probes <- unlist(probes_lifted[mapped])
+      seqlevels(probes, pruning.mode = "coarse") <- object@genome$chr
+      seqinfo(probes) <- Seqinfo(object@genome$chr, object@genome$size, genome = "hg38")
     }
 
     if(is.null(features)) {
@@ -311,6 +323,23 @@ CNV.create_anno <- function(bin_minprobes = 15, bin_minsize = 50000, bin_maxsize
 
     return(object)
   }
+}
+
+
+# Resolve the hg19→hg38 chain object from the value of the `chain` parameter.
+# Accepts NULL (auto-download from UCSC), a file path, or an existing Chain object.
+.resolve_chain_hg19_hg38 <- function(chain) {
+  if (inherits(chain, "Chain")) return(chain)
+  if (is.null(chain)) {
+    url <- "https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/hg19ToHg38.over.chain.gz"
+    tmp <- tempfile(fileext = ".chain.gz")
+    message("downloading hg19ToHg38.over.chain.gz from UCSC ...")
+    utils::download.file(url, tmp, mode = "wb", quiet = FALSE)
+    return(rtracklayer::import.chain(tmp))
+  }
+  if (is.character(chain) && length(chain) == 1L)
+    return(rtracklayer::import.chain(chain))
+  stop("'chain' must be NULL, a path to a .chain/.chain.gz file, or a Chain object from rtracklayer::import.chain()")
 }
 
 
